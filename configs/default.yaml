@@ -1,0 +1,96 @@
+# ─── 임베딩 모델 ───
+embedding:
+  model_name: "SamilPwC-AXNode-GenAI/PwC-Embedding_expr" # 한국어 MTEB 1위 SOTA (Mean 79.18)
+  device: "cuda:0"
+  use_fp16: true
+  max_length: 512                     # 청크 인코딩 시 최대 토큰
+  batch_size: 32                      # 배치 인코딩 크기
+  embedding_dim: 1024
+
+# ─── 리랭커 ───
+reranker:
+  model_name: "dragonkue/bge-reranker-v2-m3-ko"
+  device: "cuda:0"
+  use_fp16: true
+  top_k: 5                            # 최종 리랭킹 결과 수
+
+# ─── LLM (vLLM 외부 서버) ───
+llm:
+  base_url: "http://localhost:8000/v1" # vLLM OpenAI 호환 API 주소
+  model_name: "Qwen/Qwen2.5-32B-Instruct-AWQ" # Pure Text SOTA LLM (vLLM 100% 호환)
+  max_tokens: 2048                     # 생성 최대 토큰
+  temperature: 0.7
+  top_p: 0.8
+  timeout: 120                         # 초 (28.6 tok/s 기준 충분)
+
+# ─── 벡터 DB (Qdrant) ───
+qdrant:
+  host: "localhost"
+  port: 6333
+  collection_name: "sota_rag_docs"
+  dense_vector_size: 1024              # PwC-Embedding_expr 차원
+  sparse_vector_name: "bm25"          # 스파스 벡터 필드명
+
+# ─── 검색 ───
+retriever:
+  initial_top_k: 100                   # 1단계 검색 후보 수
+  rrf_k: 60                            # RRF k 파라미터
+  dense_weight: 0.6                    # RRF 내 Dense 가중치
+  sparse_weight: 0.4                   # RRF 내 Sparse 가중치
+
+# ─── 청킹 ───
+# 주의: chunk_size는 Kiwi 형태소 수 기준이고 embedding.max_length(512)는 XLM-R
+# 서브워드 토큰 기준이라 단위가 다르다. 한국어는 서브워드가 형태소보다 1.2~1.5배
+# 많이 나오므로, chunk_size를 임베더 한계보다 충분히 낮게 잡아야 청크 뒷부분이
+# 임베딩 단계에서 조용히 잘리지 않는다.
+#
+# max_chunk_size 관련 [2026-07-30 수정]: chunker._group_sentences()는 chunk_size를
+# 넘기지 않는 문장이 이어질 때 청크를 나누는데, "새 문장 하나만으로 chunk_size를
+# 초과하지만 max_chunk_size는 넘지 않는" 경우 그 문장은 강제 분할되지 않고
+# 그대로 새 청크의 시작이 되며, 거기에 직전 청크의 오버랩(chunk_overlap)까지
+# 더해진다. 즉 실제로 만들어질 수 있는 최대 청크 크기는 max_chunk_size + chunk_overlap다.
+# 이 값이 chunk_size를 넘으면 결국 같은 "조용한 잘림" 문제가 재발하므로,
+# max_chunk_size는 반드시 (chunk_size - chunk_overlap) 이하로 잡아야 한다.
+chunking:
+  method: "sentence"                   # 문장 단위 분할 (Kiwi)
+  chunk_size: 320                      # 토큰(형태소) 기준
+  chunk_overlap: 48                    # ~15% 오버랩
+  max_chunk_size: 272                  # chunk_size - chunk_overlap (위 설명 참조)
+
+# ─── 가드레일 ───
+guardrails:
+  input:
+    injection_model: "meta-llama/Llama-Prompt-Guard-2-86M"
+    injection_threshold: 0.5              # Prompt-Guard-2 softmax 출력 → 0.5 기본값 (구 DeBERTa: 0.85)
+    injection_device: "cuda:0"
+    pii_patterns:                      # 정규식 패턴 (한국어 PII 10종)
+      # [2026-07-30 개선] resident_id/card_number/passport에 숫자·영숫자 경계
+      # lookaround 추가(긴 숫자열 내부 부분 매칭 방지), car_number는 실제 번호판에
+      # 쓰이는 한글 음절로 제한(예: "직원 250명 2026년" 오탐 방지).
+      mobile: '01[016789][-.\s]?\d{3,4}[-.\s]?\d{4}'
+      phone: '0[2-6][1-5]?[-.\s]?\d{3,4}[-.\s]?\d{4}'
+      email: '[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}'
+      card_number: '(?<!\d)\d{4}[-.\s]?\d{4}[-.\s]?\d{4}[-.\s]?\d{4}(?!\d)'
+      resident_id: '(?<!\d)\d{2}[01]\d[0-3]\d[-.\s]?[1-8]\d{6}(?!\d)'
+      passport: '(?<![A-Za-z0-9])[A-Z]{1,2}\d{7,8}(?![A-Za-z0-9])'
+      car_number: '(?<!\d)(?:[가-힣]{2}\s?)?\d{2,3}\s?[가나다라마거너더러머버서어저고노도로모보소오조구누두루무부수우주아바사자배하허호]\s?\d{4}(?!\d)'
+      ip_address: '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
+      age: '만?\s?\d{1,3}세'
+      address: '(?:서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주)(?:특별시|광역시|특별자치시|특별자치도|도)?\s?[가-힣]{1,4}(?:시|군|구)\s?[가-힣0-9\s]{1,20}(?:로|길|동|읍|면|리)\s?\d{1,5}'
+  output:
+    hallucination_model: "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
+    hallucination_device: "cuda:0"
+    entailment_threshold: 0.7          # Entailment 판정 임계값
+    contradiction_threshold: 0.5       # Contradiction 판정 임계값
+
+# ─── API 서버 ───
+api:
+  host: "0.0.0.0"
+  port: 8080
+  workers: 1                           # GPU 모델 공유를 위해 단일 워커
+  cors_origins: ["*"]
+
+# ─── 로깅 ───
+logging:
+  level: "INFO"
+  format: "json"                       # json | console
