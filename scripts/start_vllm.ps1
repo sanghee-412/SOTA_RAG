@@ -9,8 +9,8 @@
 
 if ($env:VLLM_PORT) { $VllmPort = $env:VLLM_PORT } else { $VllmPort = "8000" }
 if ($env:VLLM_MODEL) { $Model = $env:VLLM_MODEL } else { $Model = "Qwen/Qwen2.5-32B-Instruct-AWQ" }
-if ($env:VLLM_GPU_UTIL) { $GpuUtil = $env:VLLM_GPU_UTIL } else { $GpuUtil = "0.80" }
-if ($env:VLLM_MAX_MODEL_LEN) { $MaxModelLen = $env:VLLM_MAX_MODEL_LEN } else { $MaxModelLen = "32768" }
+if ($env:VLLM_GPU_UTIL) { $GpuUtil = $env:VLLM_GPU_UTIL } else { $GpuUtil = "0.58" }
+if ($env:VLLM_MAX_MODEL_LEN) { $MaxModelLen = $env:VLLM_MAX_MODEL_LEN } else { $MaxModelLen = "8192" }
 
 Write-Host "=== vLLM 서버 시작 ===" -ForegroundColor Cyan
 Write-Host "모델: $Model"
