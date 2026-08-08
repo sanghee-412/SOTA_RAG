@@ -283,8 +283,22 @@ class HallucinationDetector(BaseGuardrail):
             프로세스 수명 내내 점유 상태로 남는다. 그래서 사후 반납이 아니라
             피크 자체를 상수로 묶어야 한다.
 
-            고정 크기(nli_batch_size)로 쪼개면 피크가 입력과 무관해진다. 각
-            마이크로배치 결과는 즉시 CPU 로 옮겨 GPU 에 누적되지 않게 한다.
+            고정 크기(nli_batch_size)로 쪼개면 피크가 입력과 무관해진다.
+
+        [2026-08 속도 보정]
+            초판은 마이크로배치마다 `.cpu()`를 호출해 매 순전파 뒤에 GPU 동기화를
+            강제했다. 그런데 VRAM 을 잡아먹는 건 순전파 중간의 어텐션·FFN
+            활성화값이고, 이건 `with torch.no_grad()` 블록을 빠져나오는 즉시
+            참조가 끊겨 자동 해제된다 — 결과 확률 텐서 자체는 (batch, 3) 크기라
+            GPU 에 몇 개 쌓여 있어도 무시할 수준이다. 즉 매번 동기화할 VRAM 상의
+            이유가 없었다. 그래서 결과는 GPU 에 그대로 쌓아두고, CPU 전송(=동기화)
+            은 루프가 끝난 뒤 **한 번만** 한다. 짧은 답변(마이크로배치 1회)은
+            원래도 영향이 없고, 긴 답변에서만 체감되던 반복 동기화 오버헤드가
+            이걸로 N회 → 1회로 줄어든다.
+
+            (`.cpu(non_blocking=True)` 는 시도하지 않았다 — 목적지가 pinned
+            memory 일 때만 실제로 비동기이고, `.cpu()` 가 매번 새로 할당하는
+            텐서는 pinned 가 아니라 사실상 그대로 블로킹이라 의미가 없다.)
 
         판정 결과는 쪼개기 전과 동일하다 — softmax 는 행 단위이고 패딩 위치는
         어텐션 마스크로 무시되므로, 배치 경계는 확률값에 영향을 주지 않는다.
@@ -315,15 +329,18 @@ class HallucinationDetector(BaseGuardrail):
 
             with torch.no_grad():
                 logits = self._model(**inputs).logits
-                # float() 로 승격 후 CPU 이전: GPU 에 결과가 누적되지 않게 한다.
-                prob_chunks.append(torch.softmax(logits, dim=-1).float().cpu())
+                # GPU에 그대로 둔다 — 결과는 (batch, 3)짜리 작은 텐서라 CPU 전송을
+                # 매번 기다릴 필요가 없다. 활성화값(진짜 VRAM 소비 주체)은 이
+                # 블록을 벗어나는 순간 이미 해제된다.
+                prob_chunks.append(torch.softmax(logits, dim=-1).float())
 
             # 다음 마이크로배치가 같은 블록을 재사용하도록 참조를 즉시 끊는다.
             del inputs, logits
 
         if not prob_chunks:
             return torch.empty((0, 3))
-        return torch.cat(prob_chunks, dim=0)
+        # 동기화(CPU 전송)는 여기서 딱 한 번만 발생한다.
+        return torch.cat(prob_chunks, dim=0).cpu()
 
     def verify_sentence_against_contexts(
         self, contexts: list[str], sentence: str
