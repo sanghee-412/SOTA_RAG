@@ -24,6 +24,7 @@ from sota_rag.retriever.sparse_retriever import SparseRetriever
 from sota_rag.retriever.vectorstore import QdrantVectorStore
 from sota_rag.utils.korean_nlp import get_korean_nlp
 from sota_rag.utils.logging import get_logger, setup_logging
+from sota_rag.utils.vram_monitor import apply_vram_budget
 
 logger = get_logger(__name__)
 
@@ -56,6 +57,14 @@ async def initialize_services() -> None:
     # 1. Settings + 로깅
     settings = get_settings()
     setup_logging(level=settings.logging.level, fmt=settings.logging.format)
+
+    # 1-1. VRAM 하드 캡 — 반드시 모델 로드 이전에 적용해야 한다.
+    #      같은 GPU 위의 vLLM · 외부 sLLM 의 몫을 이 프로세스가 잠식하지 못하게
+    #      막는 안전장치다(초과 시 조용한 잠식 대신 OOM 으로 실패).
+    apply_vram_budget(
+        settings.resources.max_vram_fraction,
+        device_index=settings.resources.device_index,
+    )
 
     # 2. KoreanNLP
     korean_nlp = get_korean_nlp()

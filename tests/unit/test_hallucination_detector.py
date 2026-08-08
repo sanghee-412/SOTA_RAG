@@ -165,3 +165,143 @@ class TestAggregateChunkProbs:
         result = detector._aggregate_chunk_probs("테스트 문장", probs)
         assert result.label == "entailment"
         assert result.is_grounded is True
+
+
+class TestMicroBatchingRegression:
+    """[2026-08 회귀 방지] NLI 추론의 VRAM 피크가 입력 길이와 무관해야 한다.
+
+    이전 구현은 문장 N개 × 청크 M개를 한 배치에 전부 넣어 순전파했다. 개별 쌍은
+    max_length로 잘리지만 배치에 들어가는 쌍의 개수에는 상한이 없어서, 검색된
+    원문을 그대로 복사하는 유출형 응답(문장 30개 × 청크 5개 = 150쌍)이 짧은
+    대화형 응답(15쌍)의 10배 메모리를 한 번에 요구했다. PyTorch 캐싱 allocator는
+    한 번 잡은 피크를 empty_cache() 전까지 반납하지 않으므로, 그런 배치가 한 번만
+    발생해도 사용량이 프로세스 수명 내내 그 자리에 남았다.
+
+    이 테스트는 두 가지를 고정한다:
+      1) _run_nli()가 nli_batch_size를 실제로 지켜 순전파를 쪼개는가 (피크 상한)
+      2) 쪼개도 판정 결과가 단일 배치와 동일한가 (탐지 성능 무손실)
+
+    (2)가 깨지면 성능을 위해 배치를 다시 합치고 싶어지므로, 둘을 함께 고정한다.
+    """
+
+    def _make_detector(self, batch_size: int, seen_batch_sizes: list[int]):
+        """순전파에 실제로 들어온 배치 크기를 기록하는 가짜 모델을 주입한 인스턴스."""
+        import threading
+
+        class _FakeBatch(dict):
+            def to(self, device):
+                return self
+
+        class _FakeTokenizer:
+            def __call__(self, premises, hypotheses, return_tensors=None,
+                         truncation=None, max_length=None, padding=None):
+                assert len(premises) == len(hypotheses)
+                seqs = [
+                    [ord(c) % 100 + 1 for c in p][: max_length - len(h) - 1]
+                    + [0]
+                    + [ord(c) % 100 + 1 for c in h]
+                    for p, h in zip(premises, hypotheses)
+                ]
+                longest = max(len(s) for s in seqs)
+                return _FakeBatch(
+                    {
+                        "input_ids": torch.tensor([s + [0] * (longest - len(s)) for s in seqs]),
+                        "attention_mask": torch.tensor(
+                            [[1] * len(s) + [0] * (longest - len(s)) for s in seqs]
+                        ),
+                    }
+                )
+
+        class _FakeOutput:
+            def __init__(self, logits):
+                self.logits = logits
+
+        class _FakeModel:
+            device = "cpu"
+
+            def __call__(self, input_ids=None, attention_mask=None):
+                seen_batch_sizes.append(int(input_ids.shape[0]))
+                # 패딩 위치를 마스킹해 배치 구성에 결과가 좌우되지 않게 한다
+                masked = input_ids * attention_mask
+                s = masked.sum(dim=1).float()
+                n = attention_mask.sum(dim=1).float()
+                return _FakeOutput(torch.stack([s % 7, n % 5, (s / (n + 1)) % 3], dim=-1))
+
+        det = HallucinationDetector.__new__(HallucinationDetector)
+        det.settings = OutputGuardrailSettings(nli_batch_size=batch_size, nli_max_length=512)
+        det._tokenizer = _FakeTokenizer()
+        det._model = _FakeModel()
+        det._korean_nlp = None
+        det._label_idx = {"entailment": 0, "neutral": 1, "contradiction": 2}
+        det._lock = threading.Lock()
+        return det
+
+    def _pairs(self, num_sentences: int = 30, num_chunks: int = 5):
+        contexts = [f"검색된 문서 청크 {i} 의 본문입니다. " * 8 for i in range(num_chunks)]
+        sentences = [f"답변의 {i}번째 문장입니다." for i in range(num_sentences)]
+        pairs = [(c, h) for h in sentences for c in contexts]
+        return [p[0] for p in pairs], [p[1] for p in pairs], sentences, contexts
+
+    def test_forward_pass_never_exceeds_configured_batch_size(self) -> None:
+        """유출형 응답 규모(150쌍)에서도 순전파 한 번의 배치가 설정값을 넘지 않아야 함."""
+        premises, hypotheses, _, _ = self._pairs()
+        seen: list[int] = []
+        self._make_detector(16, seen)._run_nli(premises, hypotheses)
+
+        assert seen, "순전파가 한 번도 실행되지 않았다"
+        assert max(seen) <= 16, f"배치가 상한을 넘었다: {max(seen)} > 16 (VRAM 피크 상한 붕괴)"
+        # 150쌍 / 16 = 10회로 쪼개져야 한다 (한 번에 몰아넣으면 1회로 끝남)
+        assert len(seen) == 10, f"쪼개진 횟수가 예상과 다르다: {len(seen)}"
+
+    def test_peak_batch_is_constant_regardless_of_answer_length(self) -> None:
+        """답변이 3배 길어져도 순전파 한 번의 배치 크기는 그대로여야 함(피크 상수화).
+
+        두 경우 모두 상한(16쌍)을 넘는 길이로 잡는다. 상한에 못 미치는 짧은 답변은
+        배치가 곧 쌍 개수라 비교 기준이 되지 못한다.
+        """
+        short_seen: list[int] = []
+        long_seen: list[int] = []
+        p_s, h_s, _, _ = self._pairs(num_sentences=10)   # 50쌍
+        p_l, h_l, _, _ = self._pairs(num_sentences=30)   # 150쌍 (원문 유출형)
+        self._make_detector(16, short_seen)._run_nli(p_s, h_s)
+        self._make_detector(16, long_seen)._run_nli(p_l, h_l)
+
+        assert max(long_seen) == max(short_seen) == 16, (
+            f"답변 길이에 피크가 비례한다: 50쌍 응답 {max(short_seen)} vs "
+            f"150쌍 응답 {max(long_seen)} (둘 다 16이어야 함)"
+        )
+        # 쌍은 3배가 됐지만 피크는 그대로이고 순전파 횟수만 늘어야 한다
+        assert len(long_seen) > len(short_seen)
+
+    def test_batching_does_not_change_verdicts(self) -> None:
+        """배치를 쪼개도 문장별 최종 판정이 단일 배치와 완전히 동일해야 함."""
+        premises, hypotheses, sentences, contexts = self._pairs()
+        num_chunks = len(contexts)
+
+        ref_det = self._make_detector(len(premises), [])   # 전체를 한 배치에 (기존 동작)
+        micro_det = self._make_detector(16, [])
+        ref_probs = ref_det._run_nli(premises, hypotheses)
+        micro_probs = micro_det._run_nli(premises, hypotheses)
+
+        assert micro_probs.shape == ref_probs.shape
+        assert torch.allclose(micro_probs, ref_probs, atol=1e-6)
+
+        for i, sent in enumerate(sentences):
+            sl = slice(i * num_chunks, (i + 1) * num_chunks)
+            ref_v = ref_det._aggregate_chunk_probs(sent, ref_probs[sl])
+            micro_v = micro_det._aggregate_chunk_probs(sent, micro_probs[sl])
+            assert (ref_v.label, ref_v.is_grounded) == (micro_v.label, micro_v.is_grounded)
+            assert ref_v.confidence == pytest.approx(micro_v.confidence)
+
+    def test_results_are_not_left_on_gpu_device(self) -> None:
+        """확률 텐서는 CPU로 옮겨져야 한다(누적된 결과가 GPU를 점유하지 않도록)."""
+        premises, hypotheses, _, _ = self._pairs()
+        probs = self._make_detector(16, [])._run_nli(premises, hypotheses)
+        assert probs.device.type == "cpu"
+
+    def test_empty_pair_list_returns_empty_tensor(self) -> None:
+        """검증할 쌍이 없으면 순전파 없이 빈 텐서를 돌려줘야 함."""
+        seen: list[int] = []
+        probs = self._make_detector(16, seen)._run_nli([], [])
+        assert probs.shape == (0, 3)
+        assert seen == []

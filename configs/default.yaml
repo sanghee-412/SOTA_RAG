@@ -82,6 +82,44 @@ guardrails:
     hallucination_device: "cuda:0"
     entailment_threshold: 0.7          # Entailment 판정 임계값
     contradiction_threshold: 0.5       # Contradiction 판정 임계값
+    # [2026-08] NLI 추론 VRAM 피크 상한. 두 값은 한 세트다 —
+    # 피크 VRAM ≈ f(nli_batch_size × nli_max_length).
+    #
+    # 이전에는 답변 문장 N개 × 청크 M개를 한 배치에 전부 넣어서, 답변이 길수록
+    # 피크가 선형으로 커졌다(짧은 답변 15쌍 vs 원문 유출형 응답 150쌍). 캐싱
+    # allocator 는 한 번 잡은 피크를 반납하지 않으므로 큰 배치가 한 번만 떠도
+    # 그 사용량이 프로세스 수명 내내 남는다. 이제 아래 크기로 쪼개 추론하므로
+    # 피크가 입력과 무관한 상수다.
+    #
+    # 16 → 쌍 16개 × 512토큰. mDeBERTa-base 기준 활성화 수백 MB 수준.
+    # 늘리면 처리량이 오르는 대신 피크도 비례해 오른다. GPU 를 독점하는
+    # 환경이면 32~64 까지 올려도 무방하다.
+    nli_batch_size: 16
+    nli_max_length: 512
+
+# ─── 프로세스 GPU 예산 ───
+# [2026-08 신설] 한 GPU 에 여러 프로세스가 공존하는 배치를 전제로, 이 API
+# 프로세스가 쓸 수 있는 VRAM 을 하드 캡으로 고정한다. 초과 요청은 다른
+# 프로세스 메모리를 잠식하는 대신 OOM 으로 실패한다 → 예산이 보장이 된다.
+#
+# A40(nvidia-smi 기준 총 ~44.4GiB) 배분 예시:
+#   vLLM (scripts/start_vllm.sh, gpu-memory-utilization 0.58)  ≈ 25.8 GiB
+#   SOTA API (아래 0.15)                                        ≈  6.7 GiB
+#   ─────────────────────────────────────────────────────────────────────
+#   남는 몫 (PII 탐지용 외부 sLLM 등)                           ≈ 11.9 GiB
+#
+# 0.15 산정 근거: 모델 가중치 fp16 합 ~3.1GiB(임베더 1.2 + 리랭커 1.2 +
+# 인젝션 0.2 + NLI 0.5) + 인제스트 시 임베딩 배치(batch_size 32) 활성화
+# ~0.6GiB + NLI 마이크로배치 ~0.5GiB → 실사용 ~4.2GiB. 2.5GiB 여유.
+#
+# ⚠️ 이 캡은 PyTorch 캐싱 allocator 에만 걸리고 CUDA 컨텍스트(~0.3~0.5GiB)는
+#    포함하지 않는다. nvidia-smi 실측은 (총량 × 비율) + 컨텍스트 정도가 된다.
+# ⚠️ 캡을 너무 낮추면 인제스트 중 OOM 이 난다. 기동 로그의 vram_budget_applied
+#    와 실측(nvidia-smi --query-compute-apps)을 비교해 조정할 것.
+# null 로 두면 캡을 걸지 않는다(GPU 독점 환경).
+resources:
+  max_vram_fraction: 0.15
+  device_index: 0
 
 # ─── API 서버 ───
 api:

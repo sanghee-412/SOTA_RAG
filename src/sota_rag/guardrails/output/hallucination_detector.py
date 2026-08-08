@@ -49,6 +49,24 @@ VRAM: ~0.7 GB (FP16)
          텍스트를 노이즈로 인식해 entailment 점수가 부당하게 낮아짐(neutral로 오판).
          5개 청크 시나리오로 실제 모델에 태워본 결과 확인됨.
 
+[개선 사항 - 2026-08]
+   10. [Critical] VRAM 피크 상수화 — 배치 크기를 입력에서 분리:
+       → 개선 5에서 도입한 "문장 N개 × 청크 M개를 한 배치에 전부" 방식은 GPU
+         호출 횟수는 1회로 줄였지만, 배치에 들어가는 쌍의 개수에 상한이 없어
+         VRAM 피크가 답변 길이에 선형 비례했다. 짧은 대화형 답변은 3문장 × 5청크
+         = 15쌍인데, 검색된 원문을 그대로 복사하는 유출형 응답은 30문장 × 5청크
+         = 150쌍이 되어 한 번의 순전파가 요구하는 메모리가 10배로 뛰었다.
+       → PyTorch 캐싱 allocator 는 한 번 예약한 메모리를 empty_cache() 전까지
+         드라이버에 반납하지 않으므로, 그런 큰 배치가 **한 번만** 발생해도 그
+         피크가 프로세스 수명 내내 점유 상태로 남는다(실측: 이후 요청이 전부
+         작아져도 사용량이 내려오지 않음).
+       → _run_nli() 에서 nli_batch_size 단위 마이크로배치로 쪼개고 각 결과를
+         즉시 CPU 로 옮기도록 변경. 피크가 입력과 무관한 상수가 된다.
+         판정 결과는 쪼개기 전과 동일하다(softmax 는 행 단위, 패딩은 마스킹됨).
+       → 문장 수 자체에는 상한을 두지 않는다. 문장을 잘라내면 뒤쪽 문장의
+         할루시네이션을 조용히 놓치게 되고, llm.max_tokens 가 답변 길이를 이미
+         묶고 있어 쌍 개수에는 자연 상한이 있다.
+
 Lazy loading: 첫 호출 시에만 GPU에 로드.
 """
 
@@ -250,6 +268,63 @@ class HallucinationDetector(BaseGuardrail):
             is_grounded=is_grounded,
         )
 
+    def _run_nli(self, premises: list[str], hypotheses: list[str]) -> "torch.Tensor":
+        """(전제, 가설) 쌍 목록을 고정 크기 마이크로배치로 나눠 NLI 확률을 계산한다.
+
+        [2026-08 신설 — VRAM 피크 상수화]
+            이전 구현은 문장 N개 × 청크 M개를 **한 배치에 전부** 넣어 순전파했다.
+            개별 쌍은 max_length 로 잘리지만 배치에 몇 쌍이 들어가는지는 상한이
+            없어서, 답변이 길어질수록(특히 검색된 원문을 그대로 복사하는 유출형
+            응답) VRAM 피크가 선형으로 커졌다. 짧은 대화형 답변은 15쌍인데
+            원문 유출 응답은 150쌍이 되는 식이다.
+
+            PyTorch 캐싱 allocator 는 한 번 예약한 메모리를 empty_cache() 전까지
+            드라이버에 돌려주지 않으므로, 큰 배치가 **한 번만** 발생해도 그 피크가
+            프로세스 수명 내내 점유 상태로 남는다. 그래서 사후 반납이 아니라
+            피크 자체를 상수로 묶어야 한다.
+
+            고정 크기(nli_batch_size)로 쪼개면 피크가 입력과 무관해진다. 각
+            마이크로배치 결과는 즉시 CPU 로 옮겨 GPU 에 누적되지 않게 한다.
+
+        판정 결과는 쪼개기 전과 동일하다 — softmax 는 행 단위이고 패딩 위치는
+        어텐션 마스크로 무시되므로, 배치 경계는 확률값에 영향을 주지 않는다.
+
+        Args:
+            premises: 전제(검색된 문서 청크) 리스트.
+            hypotheses: 가설(답변 문장) 리스트. premises 와 길이가 같아야 한다.
+
+        Returns:
+            torch.Tensor: shape (len(premises), 3) CPU 소프트맥스 확률 텐서.
+        """
+        import torch
+
+        batch_size = max(1, int(self.settings.nli_batch_size))
+        max_length = int(self.settings.nli_max_length)
+        prob_chunks: list["torch.Tensor"] = []
+
+        for start in range(0, len(premises), batch_size):
+            end = start + batch_size
+            inputs = self._tokenizer(
+                premises[start:end],
+                hypotheses[start:end],
+                return_tensors="pt",
+                truncation="only_first",
+                max_length=max_length,
+                padding=True,
+            ).to(self._model.device)
+
+            with torch.no_grad():
+                logits = self._model(**inputs).logits
+                # float() 로 승격 후 CPU 이전: GPU 에 결과가 누적되지 않게 한다.
+                prob_chunks.append(torch.softmax(logits, dim=-1).float().cpu())
+
+            # 다음 마이크로배치가 같은 블록을 재사용하도록 참조를 즉시 끊는다.
+            del inputs, logits
+
+        if not prob_chunks:
+            return torch.empty((0, 3))
+        return torch.cat(prob_chunks, dim=0)
+
     def verify_sentence_against_contexts(
         self, contexts: list[str], sentence: str
     ) -> SentenceVerification:
@@ -273,25 +348,9 @@ class HallucinationDetector(BaseGuardrail):
             )
 
         try:
-            import torch
-
             hypothesis = _strip_citation_tags(sentence)
-            pairs = [(ctx, hypothesis) for ctx in contexts]
             with self._lock:
-                # batch_encode_plus는 최신 tokenizer(fast)에서 제거된 경우가 있어
-                # 표준 __call__(premise_list, hypothesis_list) 형태로 배치 인코딩
-                inputs = self._tokenizer(
-                    [p[0] for p in pairs],
-                    [p[1] for p in pairs],
-                    return_tensors="pt",
-                    truncation="only_first",
-                    max_length=512,
-                    padding=True,
-                ).to(self._model.device)
-
-                with torch.no_grad():
-                    logits = self._model(**inputs).logits
-                    chunk_probs = torch.softmax(logits, dim=-1)
+                chunk_probs = self._run_nli(list(contexts), [hypothesis] * len(contexts))
 
             return self._aggregate_chunk_probs(sentence, chunk_probs)
 
@@ -334,29 +393,17 @@ class HallucinationDetector(BaseGuardrail):
             ]
 
         try:
-            import torch
-
-            # 문장 N개 × 청크 M개 조합을 전부 배치로 인코딩 (여전히 GPU 호출 1회)
+            # 문장 N개 × 청크 M개 조합을 고정 크기 마이크로배치로 나눠 추론.
             # 가설 텍스트는 인용 태그를 제거한 버전 사용 (원본 sentences는 결과 리포팅에 그대로 사용)
             num_contexts = len(contexts)
             hypotheses = [_strip_citation_tags(sent) for sent in sentences]
             pairs = [(ctx, hyp) for hyp in hypotheses for ctx in contexts]
 
             with self._lock:
-                # batch_encode_plus는 최신 tokenizer(fast)에서 제거된 경우가 있어
-                # 표준 __call__(premise_list, hypothesis_list) 형태로 배치 인코딩
-                inputs = self._tokenizer(
+                all_probs = self._run_nli(
                     [p[0] for p in pairs],
                     [p[1] for p in pairs],
-                    return_tensors="pt",
-                    truncation="only_first",
-                    max_length=512,
-                    padding=True,
-                ).to(self._model.device)
-
-                with torch.no_grad():
-                    logits = self._model(**inputs).logits
-                    all_probs = torch.softmax(logits, dim=-1)  # shape (N*M, 3)
+                )  # shape (N*M, 3), CPU
 
             results = []
             for i, sent in enumerate(sentences):

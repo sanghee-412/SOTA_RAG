@@ -107,10 +107,48 @@ class OutputGuardrailSettings(BaseModel):
     entailment_threshold: float = 0.7
     contradiction_threshold: float = 0.5
 
+    # [2026-08] NLI 추론 VRAM 상한선.
+    #   nli_batch_size: 한 번의 순전파에 넣을 (전제, 가설) 쌍의 최대 개수.
+    #     이 값이 곧 NLI 추론의 VRAM 피크를 결정한다. 예전에는 답변 문장 N개 ×
+    #     청크 M개를 한 배치에 전부 넣어, 답변이 길어질수록(특히 원문을 그대로
+    #     복사하는 유출형 응답) 피크가 선형으로 커졌다. 고정 크기로 쪼개면
+    #     피크가 입력과 무관한 상수가 된다.
+    #   nli_max_length: 쌍 하나의 최대 토큰 수(전제만 절단, truncation="only_first").
+    #     피크 VRAM ≈ f(nli_batch_size × nli_max_length) 이므로 두 값이 한 세트다.
+    nli_batch_size: int = 16
+    nli_max_length: int = 512
+
 
 class GuardrailSettings(BaseModel):
     input: InputGuardrailSettings = Field(default_factory=InputGuardrailSettings)
     output: OutputGuardrailSettings = Field(default_factory=OutputGuardrailSettings)
+
+
+class ResourceSettings(BaseModel):
+    """프로세스 단위 GPU 자원 예산.
+
+    [2026-08 신설] 같은 GPU 위에 vLLM(생성) · SOTA API(임베더/리랭커/가드레일) ·
+    외부 sLLM 이 공존하는 배치를 전제로, API 프로세스가 쓸 수 있는 VRAM 상한을
+    **하드 캡**으로 고정한다.
+
+    max_vram_fraction:
+        torch.cuda.set_per_process_memory_fraction() 에 넘길 값으로, GPU 전체
+        메모리 대비 비율이다. PyTorch 캐싱 allocator 가 이 선을 넘으려 하면
+        할당이 성공하는 대신 OOM 으로 실패한다 — 즉 이 프로세스가 다른 프로세스의
+        몫을 잠식하는 일이 구조적으로 불가능해진다.
+
+        None 이면 캡을 걸지 않는다(단일 프로세스로 GPU 를 독점할 때).
+
+        ⚠️ 이 캡은 캐싱 allocator 에만 적용되고 CUDA 컨텍스트(프로세스당 약
+        0.3~0.5GiB)는 포함하지 않는다. nvidia-smi 로 본 실제 사용량은
+        (전체 × max_vram_fraction) + 컨텍스트 정도가 된다.
+
+    device_index:
+        캡을 적용할 GPU 인덱스. 멀티 GPU 가 아니면 0.
+    """
+
+    max_vram_fraction: float | None = 0.15
+    device_index: int = 0
 
 
 class APISettings(BaseModel):
@@ -135,6 +173,7 @@ class Settings(BaseModel):
     retriever: RetrieverSettings = Field(default_factory=RetrieverSettings)
     chunking: ChunkingSettings = Field(default_factory=ChunkingSettings)
     guardrails: GuardrailSettings = Field(default_factory=GuardrailSettings)
+    resources: ResourceSettings = Field(default_factory=ResourceSettings)
     api: APISettings = Field(default_factory=APISettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
 
